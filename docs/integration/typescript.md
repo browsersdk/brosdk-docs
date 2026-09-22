@@ -447,7 +447,8 @@ const code = sdk.shutdown()
 | `POST` | `/sdk/v1/env/update` | 更新环境 | `sdk.envUpdate` |
 | `POST` | `/sdk/v1/env/page` | 环境列表（分页） | `sdk.envPage` |
 | `POST` | `/sdk/v1/env/destroy` | 销毁环境 | `sdk.envDestroy` |
-| `POST` | `/sdk/v1/shutdown` | 停止 SDK | `sdk.shutdown` |
+
+> **注意**：`POST /sdk/v1/shutdown` 当前版本未实现，停止 SDK 请使用 C ABI `sdk_shutdown()`（见 sdk-reference 6.4.5）。
 
 **请求示例**：
 

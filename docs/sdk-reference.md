@@ -1,6 +1,6 @@
 # BroSDK 接入参考
 
-> **当前版本：v2.1.0.2 最后更新：2026-08-09** 本文档是 BroSDK 的统一接入参考文档。内容覆盖动态库接口与 Web API；行为以当前版本源码和 `brosdk.h` 公开接口为准。
+> **当前版本：v2.1.0.4 最后更新：2026-09-22** 本文档是 BroSDK 的统一接入参考文档。内容覆盖动态库接口与 Web API；行为以当前版本源码和 `brosdk.h` 公开接口为准。
 
 ## 目录
 
@@ -97,11 +97,11 @@ BroSDK 是一个使用 C/C++ 实现的浏览器环境管理 SDK，对外提供�
 
 重要说明：
 
-- 当前异步动态库接口可能返回 `CL_DONE`，也可能直接返回 `reqId`
+- 当前实现中，**异步动态库接口受理后恒返回 `CL_DONE`**，不会把实际 `reqId` 作为返回值。`sdk_is_reqid(返回值)` 在这些接口上恒为 false。`> 100000` 这一档保留给协议层，接入方不需要按它编码判断逻辑
 
 - 对于 Web API 异步 ACK，顶层 `reqId` 也可能是 `0`，也可能是实际受理到的请求 ID
 
-- 业务接入时，应把“`sdk_is_done(code)` 或 `sdk_is_reqid(code)` 为真”都视为“异步任务已进入调度”
+- 需要关联请求与结果时，从异步回调 JSON body 的顶层 `reqId` 取，不要依赖函数返回值
 
 ### 3.4 异步回调语义
 
@@ -125,13 +125,13 @@ BroSDK 是一个使用 C/C++ 实现的浏览器环境管理 SDK，对外提供�
 
 **线程安全注意事项：**
 
-- `sdk_cookies_storage_cb_t` 在 SDK 内部已串行化，不会并发调用
+- `sdk_result_cb_t` 由**单线程 FIFO 派发器**串行投递，同一回调不会并发进入，投递顺序与产生顺序一致。宿主侧不需要为"并发进入同一回调"加锁
 
-- `sdk_result_cb_t` 不保证串行，同一回调可能在不同事件驱动时并发调用
+- `sdk_cookies_storage_cb_t`、`sdk_security_decision_cb_t` 同样在 SDK 内部串行化，不会并发调用
 
-- 建议宿主侧在回调中加锁，或只做最小操作（如入队）后在业务线程消费
+- 回调是**阻塞点**：宿主在回调里停留的时间会挤占后续通知的派发。建议只做最小操作（如入队）后在业务线程消费。Cookie 拦截回调有 5 秒超时、安全决策回调有 500 毫秒超时，超时后 SDK 按原值继续，宿主的修改被丢弃
 
-- 无论哪种回调，**禁止在回调中调用 SDK 阻塞/同步接口**（如 `sdk_init`、`sdk_shutdown`），否则可能导致死锁
+- 在回调线程内调用 SDK 同步接口**不会死锁**，但会被确定性地拒绝或降级：core-loop 线程上的同步请求返回 `CL_WBUSY`；内联执行未完成时返回 `CL_DONE` 且**不写 out 参数**；`sdk_shutdown` 在回调派发线程内调用返回 `CL_WBUSY`。因此不要在回调里调用 `sdk_shutdown`，也不要假定同步接口在回调里能拿到响应体
 
 ### 3.5 同步响应 Envelope
 
@@ -208,7 +208,7 @@ BroSDK 直接生成的同步响应结构如下：
   "type": "browser-open-success",
   "msg": "ok",
   "data": {
-    "envId": "2041695386304778240",
+    "envId": "1000000000000000001",
     "status": 2,
     "statusName": "Started",
     "progress": 100,
@@ -216,7 +216,7 @@ BroSDK 直接生成的同步响应结构如下：
   },
   "envList": [
     {
-      "envId": "2041695386304778240",
+      "envId": "1000000000000000001",
       "status": 2,
       "statusName": "Started",
       "progress": 100
@@ -510,6 +510,24 @@ WebSocket 帧中可包含带 `path` 字段的请求体，SDK 会按异步任务�
 | `env/create`、`env/update`、`env/page`、`env/getinfo`、`env/getcookiehistory`、`env/destroy` | 返回后端原始结果                                                                                | 不需要                 |
 | `browser/install`、`browser/open`、`browser/close`、`token/update`                           | 返回受理 ACK                                                                                    | 需要，用于接收最终结果 |
 
+**HTTP 传输层契约**（同步端点）：
+
+| 情况 | HTTP 状态 | 说明 |
+| --- | --- | --- |
+| 返回码 `>= 0`（成功或警告） | `200` | 响应体为 envelope 或后端 JSON |
+| 返回码 `< 0` | `500` | 响应体仍是 envelope 或后端 JSON，负码在 `code` 字段里 |
+| 处理超过 30 秒 | `504` | 返回码 `CL_ETIMEOUT`；`env/netdiag` 还会同时取消后台诊断任务 |
+| 内部 worker 排队失败 | `503` | 返回码 `CL_WBUSY` |
+| `env/netdiag` 参数非法 | `400` | 返回码 `CL_EINVALID` |
+| `env/netdiag` 并发受限 | `503` + `Retry-After: 1` | 返回码 `CL_WBUSY`，按提示 1 秒后重试 |
+
+因此**不能只看 HTTP 200 判断成败**，也不能假设所有失败都是 `200` + 负 `code`。
+
+两个额外约定：
+
+- 所有 `/sdk/v1/*` 路径**大小写不敏感**（`/SDK/V1/INIT` 同样命中）。
+- HTTP 侧不校验未知路径。请求一个没有处理分支的路径会拿到 `200` + 异步 ACK，但任务最终以 `CL_EINTERNAL` 结束（`shutdown` 就是这种情况，见 5.22）。
+
 ### 5.5 `POST /sdk/v1/init`
 
 同步初始化 SDK。
@@ -518,17 +536,19 @@ WebSocket 帧中可包含带 `path` 字段的请求体，SDK 会按异步任务�
 
 | 字段               | 类型    | 必填 | 说明                                                                   |
 | ------------------ | ------- | ---- | ---------------------------------------------------------------------- |
-| `userSig`          | string  | 是   | 后端签发的用户令牌                                                     |
+| `userSig`          | string  | 是   | 后端签发的用户令牌。为空时返回 `CL_ETOKEN_INVALID`                     |
 | `workDir`          | string  | 否   | 工作目录根路径，实际运行目录会被解析为 `workDir/appId`                 |
 | `extsDir`          | string  | 否   | 本地扩展包根目录；不传时默认使用实际运行目录下的 `extensions` 目录     |
-| `port`             | integer | 否   | 内嵌 Web API 端口；不传则不开启，传 `0` 自动分配空闲端口               |
+| `port`             | integer | 否   | **仅 C ABI 路径生效**（`sdk_init`）。通过本 HTTP 端点传入会被静默忽略，响应里也不会出现 `data.port` —— Web API 已经在运行，无需再启动一次 |
 | `sdkApiUrl`        | string  | 否   | 覆盖 SDK 后端地址；不传则使用 SDK 内置默认地址                         |
 | `autoUpdateKernel` | bool    | 否   | 覆盖 SDK 后端配置的`autoUpdateKernel`参数                              |
-| `logoPath`         | string  | 否   | 覆盖 SDK 后端配置用户图标资源，使用本地图标资源(绝对路径)              |
+| `logoPath`         | string  | 否   | 自定义浏览器窗口图标；不传则使用服务端下发的 logo。SDK 会写入 `<workDir>/<appId>/resources/logo.png`，启动内核时以 `--client-appicon=` 传入；`envs[].args` 里显式传入的 `--client-appicon` 优先级最高 |
+| `browserRuntime`   | string  | 否   | 指定浏览器运行时实现，一般不需要传                                     |
+| `apiKey`           | string  | 否   | 初始化本身不使用；仅供 `sdk_get_user_sig` 复用同一请求体               |
 | `debug`            | bool    | 否   | 开启开发者日志，默认 `false`                                           |
 | `verbose`          | bool    | 否   | 开启详细日志（输出更细粒度的内部事件），默认 `false`；生产环境建议关闭 |
 
-成功响应示例：
+成功响应示例（`data.port` 只在 C ABI 路径出现）：
 
 ```json
 {
@@ -561,6 +581,20 @@ WebSocket 帧中可包含带 `path` 字段的请求体，SDK 会按异步任务�
 - `sdk_init` 在同一进程内是全局串行入口
 
 - 若已有初始化操作进行中，后续调用直接返回 `CL_WBUSY`
+
+返回码：
+
+| 返回码 | 触发条件 |
+| --- | --- |
+| `CL_ETOKEN_INVALID` | `userSig` 为空 |
+| `CL_EWORKDIR_INVALID` | `workDir` 路径无效或不可写 |
+| `CL_WBUSY` | 已有 init 操作进行中（并发保护） |
+| `CL_EHTTP_POST` | 后端 init 请求网络不可达 |
+| `CL_ESDKAPI` | 后端返回业务失败 |
+| `CL_EPORT_UNAVAILABLE` | **仅 C ABI 路径**，指定的 `port` 被占用 |
+| `CL_OK` | 初始化成功 |
+
+> **Web API 路径与 C ABI 路径的差异**：通过 HTTP `POST /sdk/v1/init` 调用时，`port` 字段被忽略，响应里不会有 `data.port`，也不会出现 `CL_EPORT_UNAVAILABLE`。第 6 章 6.4.1 的请求体字段描述"等价于本端点"，但 `port` 字段的行为是个例外。
 
 ### 5.6 `POST /sdk/v1/info`
 
@@ -829,7 +863,7 @@ Web API 使用标准 BroSDK envelope，诊断对象位于 `data.systemProxy`：
   "data": {
     "envs": [
       {
-        "envId": "2039469749536034816",
+        "envId": "1000000000000000001",
         "remoteDebuggingPort": 65534
       }
     ],
@@ -846,6 +880,8 @@ Web API 使用标准 BroSDK envelope，诊断对象位于 `data.systemProxy`：
 | `data.envs[].envId` | string | 环境 ID，十进制字符串 |
 | `data.envs[].remoteDebuggingPort` | integer | 该环境 Chromium 的 CDP 远程调试端口 |
 | `data.eventId` | integer | 固定 `20116`（`browser-info-success`） |
+
+> **安全提示**：CDP 端口仅监听 `127.0.0.1`，但对本机任意进程无鉴权——拿到端口即可完全操控该环境已登录站点的 Cookie 与会话。接入方**不得**将该端口转发或绑定到 `0.0.0.0`、写入日志与上报系统、或暴露给远程网络。建议优先使用 `sdk_browser_command`（6.5.5）而非直连 CDP。
 
 只有正在启动、或已启动且进程仍存活的环境会出现在列表里；已退出但状态未回收的环境不会列出。C ABI 的 `sdk_browser_info` 返回的是**裸数组**（没有 `envs` 外层与 envelope），两条路径的响应形状不同，详见 6.5.4。
 
@@ -936,6 +972,9 @@ Web API 使用标准 BroSDK envelope，诊断对象位于 `data.systemProxy`：
 | `extensions` | array            | 否   | 传给已加载扩展的本次启动数据配置                                                                                                           |
 | `cookies`    | array            | 否   | 本次启动注入的 Cookie JSON 数组                                                                                                            |
 | `yunConfig`  | object           | 否   | 定制浏览器透传内容                                                                                                                         |
+| `disableOssSync` | bool         | 否   | `true` 时该环境本次打开期间不上传 OSS、不从 OSS 下载，Cookie/Storage 仅通过本地 SQLite 持久化与恢复（等同单环境级 semi-managed 模式）。全局 OSS 配置关闭时该字段无效。默认 `false`（不禁用，跟随全局配置） |
+| `enableStorage` | int           | 否   | 传给浏览器内核的 Storage 开关。默认 `1`（启用）。仅接受整数，传 `true`/`"1"` 会被静默忽略。**注意**：此字段只影响内核配置，不控制 SDK 侧的 Cookie/Storage 上传与恢复 |
+| `enableDevtools` | int          | 否   | DevTools 开关。默认 `2`。仅接受整数                                                                                                        |
 
 `browser/open` 不支持通过请求体覆盖环境绑定的 `proxy`。`bridgeProxy` 建议在创建 / 更新环境时绑定；如果只想覆盖本次启动的备用跳板，请在 `browser/open` 中传入 `bridge`。如果本次启动必须强制使用某个代理，请传入 `forward`。
 
@@ -1128,6 +1167,17 @@ Web API 使用标准 BroSDK envelope，诊断对象位于 `data.systemProxy`：
 
 - 仅包含 `envId` 的对象
 
+返回码（该端点是异步入口，HTTP 层恒返回受理 ACK）：
+
+| 返回码 | 出现位置 | 触发条件 |
+| --- | --- | --- |
+| `CL_DONE` | HTTP ACK | 请求已受理 |
+| `CL_ENOTINITIALIZED` | 异步通知 | `sdk_init` 未成功 |
+| `CL_WBUSY` | 异步通知 | 请求的环境全部处于忙态（正在启动/关闭或被隔离） |
+| `CL_OK` | 异步通知 | 关闭完成（`browser-close-success`） |
+
+关闭是**幂等**的：对未运行的环境调用 `browser/close` 不会报错。`envs` 传空数组也不会返回 `CL_EINVALID`。
+
 即时 ACK 示例：
 
 ```json
@@ -1155,7 +1205,7 @@ Web API 使用标准 BroSDK envelope，诊断对象位于 `data.systemProxy`：
   "type": "browser-close-success",
   "msg": "ok",
   "data": {
-    "envId": "2041415694746128384",
+    "envId": "1000000000000000001",
     "status": 4,
     "statusName": "Stopped",
     "progress": 100
@@ -1174,7 +1224,7 @@ Web API 使用标准 BroSDK envelope，诊断对象位于 `data.systemProxy`：
   "type": "browser-close-success",
   "msg": "ok",
   "data": {
-    "envId": "2041415694746128384",
+    "envId": "1000000000000000001",
     "status": 4,
     "statusName": "Stopped",
     "progress": 100,
@@ -1204,8 +1254,15 @@ Web API 使用标准 BroSDK envelope，诊断对象位于 `data.systemProxy`：
 | `cores`          | array            | 否       | 要清理的内核下载缓存列表；字段缺省表示不清理内核缓存，空数组表示清理全部 `.cache` 文件 |
 | `cores[ ].major` | integer / string | 条件必填 | 要清理的浏览器核心主版本号，例如 `141`                                                 |
 | `cores[ ].type`  | string           | 否       | 内核类型过滤，例如 `chrome`；不传则仅按 `major` 匹配                                   |
+| `cores[ ].kernelId` | string        | 否       | `type` 的等价别名；二者同时存在时 `kernelId` 生效                                       |
 
 `envs` 和 `cores` 至少需要提供一个有效清理目标；两者可以同时提供。
+
+数量与格式上限（超出返回 `CL_EINVALID`）：
+
+- `envs` 最多 128 项
+- `cores` 最多 64 项
+- 字符串形式的 `envId` 必须是纯 ASCII 十进制数字，否则该项被判为无效
 
 `envs[ ]` 支持：
 
@@ -1217,7 +1274,7 @@ Web API 使用标准 BroSDK envelope，诊断对象位于 `data.systemProxy`：
 
 ```json
 {
-  "envs": ["2041415694746128384", "2041415694746128385"]
+  "envs": ["1000000000000000001", "1000000000000000002"]
 }
 ```
 
@@ -1245,7 +1302,7 @@ Web API 使用标准 BroSDK envelope，诊断对象位于 `data.systemProxy`：
 
 ```json
 {
-  "envs": ["2041415694746128384"],
+  "envs": ["1000000000000000001"],
   "cores": [
     {
       "major": 141
@@ -1268,18 +1325,18 @@ Web API 使用标准 BroSDK envelope，诊断对象位于 `data.systemProxy`：
     "failed": 0,
     "results": [
       {
-        "envId": "2041415694746128384",
+        "envId": "1000000000000000001",
         "code": 0,
         "msg": "ok",
         "status": "deleted",
-        "userDataDir": "C:/BroSDK/1234567890/userdata/2041415694746128384"
+        "userDataDir": "C:/BroSDK/1234567890/userdata/1000000000000000001"
       },
       {
-        "envId": "2041415694746128385",
+        "envId": "1000000000000000002",
         "code": 0,
         "msg": "ok",
         "status": "not_found",
-        "userDataDir": "C:/BroSDK/1234567890/userdata/2041415694746128385"
+        "userDataDir": "C:/BroSDK/1234567890/userdata/1000000000000000002"
       }
     ],
     "coreCache": {
@@ -1323,11 +1380,15 @@ Web API 使用标准 BroSDK envelope，诊断对象位于 `data.systemProxy`：
 
 异步刷新 `userSig`。
 
+**这个端点走的是与 `init` 完全相同的处理逻辑**：SDK 会用新 `userSig` 向后端重跑一次完整握手（拉取配置、OSS 凭据、内核策略等），而不是只替换本地令牌字符串。因此它的耗时、失败模式与 `init` 一致，且同样受"同一进程内全局串行"限制——已有 init/token-update 进行中时返回 `CL_WBUSY`。
+
 请求字段：
 
 | 字段      | 类型   | 必填 | 说明         |
 | --------- | ------ | ---- | ------------ |
 | `userSig` | string | 是   | 新的用户令牌 |
+
+终态事件：`sdk-token-update`(10120) 受理、`sdk-token-update-success`(10121)、`sdk-token-update-failed`(10122)。失败时的返回码集合与 5.5 `init` 相同（`CL_ETOKEN_INVALID` / `CL_EHTTP_POST` / `CL_ESDKAPI` / `CL_WBUSY`）。
 
 即时 ACK 示例：
 
@@ -1358,7 +1419,7 @@ SDK 侧参数处理：
 | 请求体 | **整体原样转发**到后端 `env/create`，SDK 不新增、不删除、不改写任何字段 |
 | SDK 必填字段 | 无。空请求体（长度 0）会在进入转发前返回 `CL_EINVALID` |
 | 业务字段 | 由服务端契约定义（环境名称、指纹、代理等），本文不维护 |
-| 响应体 | 后端原始 JSON 透传，不包裹 BroSDK 的 `code/reqId/type/data` envelope |
+| 响应体 | **两种形状**：转发成功（HTTP 2xx）时透传后端原始 JSON；SDK 侧前置失败（未初始化、请求体非法、后端不可达）时返回 BroSDK envelope（`code`/`reqId`/`type`/`msg`/`data`） |
 
 前置条件与返回码：
 
@@ -1367,9 +1428,14 @@ SDK 侧参数处理：
 | `CL_ENOTINITIALIZED` | `sdk_init` 未成功，缺少后端凭据 |
 | `CL_EINVALID` | 请求体为空 |
 | `CL_EHTTP_POST` | 后端不可达，或 HTTP 状态非 2xx |
-| `CL_OK` | HTTP 调用成功 |
+| `CL_ESDKAPI` | HTTP 2xx，但响应体里的业务结果为失败 |
+| `CL_OK` | HTTP 2xx 且业务结果成功 |
 
-**重要**：HTTP 调用成功即返回 `CL_OK`，后端业务失败（响应体里的业务 `code` 非 0）只记录日志、**不改变返回码**。接入方必须解析响应体里的业务 `code`/`msg` 判定成败，不能只看 HTTP 层返回码。
+**重要（返回码语义）**：后端业务失败**会**改变返回码——SDK 解析响应体后把业务失败翻译成 `CL_ESDKAPI`（`-4000`）。在 Web API 路径上，负返回码进一步映射为 **HTTP 500**（响应体仍是上面的 envelope 或后端 JSON）。
+
+- 判定成败：`CL_OK` 才算成功；拿到 `CL_ESDKAPI` 表示"网络与协议正常、业务被拒绝"，应读响应体里的业务 `msg` 展示给用户，**不要当成传输故障重试**。
+- 业务成功的判据是响应体里的业务 `code == 200`，不是 `code == 0`。SDK 内部也按 `200` 判定（依次读取 `code` / `apiCode` / `statusCode` / `errCode` 字段）。
+- 这一条对 `env/create`、`env/update`、`env/page`、`env/destroy`、`env/getinfo` 五个转发端点同样适用。
 
 ### 5.16 `POST /sdk/v1/env/update`
 
@@ -1382,15 +1448,15 @@ SDK 侧参数处理：
 | 请求体 | 原样转发到后端 `env/update`，仅对 `envId` 做类型归一化 |
 | `envId` | 可传十进制字符串或数字；若传数字，SDK 会在出网前改写成**字符串**形式 |
 | 业务字段 | 由服务端契约定义，本文不维护 |
-| 响应体 | 后端原始 JSON 透传 |
+| 响应体 | 同 5.15：转发成功时透传后端 JSON，SDK 侧前置失败时返回 BroSDK envelope |
 
 请求示例（`envId` 之外的字段按服务端契约填写）：
 
 ```json
-{ "envId": "2062428528552448000", "envName": "示例环境" }
+{ "envId": "1000000000000000001", "envName": "示例环境" }
 ```
 
-返回码与 5.15 相同，另外请求体不是合法 JSON 时返回 `CL_EINVALID`（该接口会解析 JSON 以便归一化 `envId`）。业务失败同样只在响应体里体现。
+返回码与 5.15 相同（含业务失败返回 `CL_ESDKAPI`），另外请求体不是合法 JSON 时返回 `CL_EINVALID`（该接口会解析 JSON 以便归一化 `envId`）。
 
 ### 5.17 `POST /sdk/v1/env/page`
 
@@ -1402,9 +1468,9 @@ SDK 侧参数处理：
 | --- | --- |
 | 请求体 | **整体原样转发**到后端 `env/page`，分页字段（页码、页大小、过滤条件）全部由服务端定义 |
 | SDK 必填字段 | 无。空请求体返回 `CL_EINVALID` |
-| 响应体 | 后端原始 JSON 透传 |
+| 响应体 | 同 5.15：转发成功时透传后端 JSON，SDK 侧前置失败时返回 BroSDK envelope |
 
-返回码与 5.15 相同；业务失败只在响应体里体现。
+返回码与 5.15 相同（含业务失败返回 `CL_ESDKAPI`）。
 
 ### 5.18 `POST /sdk/v1/env/getinfo`
 
@@ -1431,10 +1497,12 @@ SDK 侧参数处理：
 
 ```json
 {
-  "envId": "2041695386304778240",
+  "envId": "1000000000000000001",
   "os": "Windows"
 }
 ```
+
+返回码与 5.15 相同（含业务失败返回 `CL_ESDKAPI`）。
 
 ### 5.19 `POST /sdk/v1/env/getcookiehistory`
 
@@ -1445,6 +1513,17 @@ SDK 侧参数处理：
 | 字段    | 类型             | 必填 | 说明    |
 | ------- | ---------------- | ---- | ------- |
 | `envId` | string / integer | 是   | 环境 ID |
+
+返回码：
+
+| 返回码 | 触发条件 |
+| --- | --- |
+| `CL_EINVALID` | 请求体为空或不是合法 JSON |
+| `CL_ENOTINITIALIZED` | `sdk_init` 未成功 |
+| `CL_EBRW_INVALIDENVID` | `envId` 缺失、类型不符或不是纯十进制 |
+| `CL_EHTTP_POST` | 后端不可达，或 HTTP 状态非 2xx |
+| `CL_ESDKAPI` | HTTP 2xx，但后端业务结果为失败 |
+| `CL_OK` | 查询成功 |
 
 请求示例：
 
@@ -2124,22 +2203,30 @@ SDK 侧参数处理：
 | --- | --- |
 | 请求体 | 原样转发到后端 `env/destroy`，仅对 `envId` 做类型归一化 |
 | `envId` | 可传十进制字符串或数字；若传数字，SDK 会在出网前改写成**字符串**形式 |
-| 响应体 | 后端原始 JSON 透传 |
+| 响应体 | 同 5.15：转发成功时透传后端 JSON，SDK 侧前置失败时返回 BroSDK envelope |
 | 本地副作用 | 后端业务删除成功后，SDK 还会删除本地 `<workDir>/<appId>/userdata/<envId>` 目录 |
 
 请求示例：
 
 ```json
-{ "envId": "2062428528552448000" }
+{ "envId": "1000000000000000001" }
 ```
 
-返回码与 5.15 相同，另外请求体不是合法 JSON 时返回 `CL_EINVALID`；业务失败只在响应体里体现。
+返回码与 5.15 相同（含业务失败返回 `CL_ESDKAPI`），另外请求体不是合法 JSON 时返回 `CL_EINVALID`。
 
 **注意：销毁环境不等于关闭浏览器**。如果该环境的浏览器仍在运行，请先调用 `browser/close` 并等待 `browser-close-success`，再调用 `env/destroy`；否则本地目录删除会因文件被占用而失败。
 
 ### 5.22 `POST /sdk/v1/shutdown`
 
-**当前版本没有实现该端点**。路径常量与请求类型映射存在，但没有对应的 handler 分支，也不在同步 HTTP 白名单里，调用不会触发停机。
+**当前版本没有实现该端点，调用不会触发停机。**
+
+这条路径在路由表里已注册，所以它**不会返回 404**，行为是：
+
+1. 该路径不在同步端点白名单里，请求走异步分支，**立即返回 HTTP 200 + 异步 ACK**（`code: 0`、`msg: "accepted"`）；
+2. 任务进入调度后找不到处理分支，以 `CL_EINTERNAL` 结束，事件名为 `CL_EUNKNOWN`；
+3. SDK 不会停机，内嵌 Web API 也不会关闭。
+
+**不要把这个 200 当成停机成功，也不要用它做探活。** 任何未注册处理分支的路径（HTTP 侧不校验未知 path）都是同样的行为。
 
 停止 SDK 请使用 C ABI 的 `sdk_shutdown()`（见 6.4.5）：无请求体，返回 `CL_OK` / `CL_WBUSY` / `CL_EINTERNAL`，成功后会关闭内嵌 Web API 服务并销毁单例。该函数不能在任何 SDK 回调线程内调用。
 
@@ -2158,7 +2245,7 @@ SDK 侧参数处理：
 | `sdk_init_cpp` | 同步 | — | 只取 `ISDK *` 句柄，不做初始化握手 |
 | `sdk_init` | 同步 | `sdk_free` | 初始化并返回结果 JSON；out 参数传 `NULL` 会降级为异步 |
 | `sdk_init_async` | 异步 | — | 受理后返回 `CL_DONE`，结果走回调 |
-| `sdk_init_webapi` | 同步 | — | 兼容入口，只拼 `{"port":N}`；不带 `userSig`，必然初始化失败 |
+| `sdk_init_webapi` | 异步 | — | 兼容入口，只拼 `{"port":N}`；不带 `userSig`，必然初始化失败，受理返回 `CL_DONE`，失败原因从 `sdk_result_cb_t` 取 |
 | `sdk_get_user_sig` | 同步 | `sdk_free` | 用 `apiKey` 换取 `userSig` |
 | `sdk_info` | 同步 | `sdk_free` | 返回运行时信息裸 JSON |
 | `sdk_token_update` | 异步 | — | 刷新 `userSig` |
@@ -2239,6 +2326,8 @@ Cookie（详见 6.7）：
 | 返回类型 | 全部为 `int32_t`（错误码语义见 6.3.2），少数辅助函数返回 `bool` / `const char *` / `void *` |
 
 C++ 接入方可在 `sdk_init` / `sdk_init_cpp` 成功后把 `sdk_handle_t` 转为 `ISDK *`，虚接口方法与同名 C 函数语义一致。
+
+注意 `ISDK` **不是全量覆盖**：`BrowserCoreCheck`（内核更新检查）与 `BrowserSnapshot` 没有对应的虚方法，需要这两个能力时仍要调用 C 函数 `sdk_browser_core_check` / `sdk_browser_snapshot`。
 
 ### 6.2 核心类型与回调
 
@@ -2349,7 +2438,7 @@ typedef void(SDK_CALL *sdk_browser_event_cb_t)(const char *data, size_t len,
 | `sdk_init` | 同步 | 初始化 SDK 并返回初始化结果 JSON |
 | `sdk_init_async` | 异步 | 受理后返回 `CL_DONE`，结果走回调 |
 | `sdk_init_cpp` | 同步 | 只取 `ISDK *` 句柄，不做初始化 |
-| `sdk_init_webapi` | 同步辅助 | 兼容入口，仅开启内置 Web API 端口 |
+| `sdk_init_webapi` | 异步辅助 | 兼容入口，仅开启内置 Web API 端口 |
 | `sdk_get_user_sig` | 同步 | 用 `apiKey` 换取 `userSig` |
 | `sdk_info` | 同步 | 返回 SDK 运行时信息 JSON |
 | `sdk_token_update` | 异步 | 刷新 `userSig` |
@@ -2383,7 +2472,7 @@ int32_t sdk_init_webapi(uint16_t port);
 | `sdkApiUrl` | string | 否 | 内置地址 | 覆盖后端 API 地址 |
 | `debug` | bool | 否 | false | 开启调试模式（更详细日志） |
 | `verbose` | bool | 否 | false | 详细模式，优先级高于 `debug` |
-| `logoPath` | string | 否 | — | 自定义窗口图标路径 |
+| `logoPath` | string | 否 | 服务端下发的 logo | 自定义浏览器窗口图标，写入 `<workDir>/<appId>/resources/logo.png`，启动内核时以 `--client-appicon=` 传入；`envs[].args` 里显式传入的 `--client-appicon` 优先级最高 |
 | `extsDir` | string | 否 | `<workDir>/<appId>/extensions` | 扩展目录，覆盖默认值；扫描只在初始化阶段进行一次 |
 | `autoUpdateKernel` | bool | 否 | 跟随后端下发 | 覆盖内核自动更新开关 |
 | `browserRuntime` | string | 否 | — | 指定浏览器运行时实现 |
@@ -2453,7 +2542,8 @@ int32_t sdk_shutdown(void);
 - 成功停机后**可以再次 `sdk_init`**，SDK 会创建全新实例；旧句柄保留为进程级墓碑对象，不要继续使用。
 - **一次停机失败即进入进程级隔离**：之后所有 C 入口恒返回 `CL_WBUSY`，既不能重试停机也不能重新初始化，只能重启进程。
 - 停机前会投递终局通知，事件为 `sdk-shutdown-success`(10141) / `sdk-shutdown-failed`(10142)。
-- 该函数是唯一不获取内部调用租约的入口，因此**不能在任何 SDK 回调里调用**。
+- 停机等待内部超时为 **20 秒**（`kSdkShutdownTimeout`），超时后进入上述不可恢复的隔离状态。
+- 该函数**不是**唯一不获取内部调用租约的入口（`sdk_register_log_cb`、`sdk_free`/`sdk_malloc`、`sdk_is_*`/`sdk_error_*` 同样不取租约），但它有自己的停机锁。**不能在任何 SDK 回调线程内调用**——回调派发线程内调用会立即返回 `CL_WBUSY`。
 
 #### 6.4.6 回调注册接口
 
@@ -2476,10 +2566,12 @@ int32_t sdk_register_security_decision_cb(sdk_security_decision_cb_t cb,
 | `sdk_register_security_decision_cb` | `sdk_security_decision_cb_t` | 有 | 代理桥按安全规则拦截某请求时 | `cb = NULL` |
 
 - 四个接口都用 `cb = NULL` 注销；注销时内部 `user_data` 一并清空。
+- **`user_data` 的释放时机**：`cb = NULL` 返回后即可安全释放。注销会推进内部 epoch，在途的回调记录在执行前会校验 epoch，不匹配就直接丢弃，不会再访问你的 `user_data`。这一保证对四类回调都成立。
 - `sdk_register_result_cb` 需要在 `sdk_init` **之前**注册，否则会漏掉初始化事件。
-- `sdk_register_log_cb` 恒返回 `CL_OK`：它不依赖单例、不受停机状态影响。
+- `sdk_register_log_cb` 恒返回 `CL_OK`：它不依赖单例、不受停机状态影响，也不获取内部调用租约。
 - 其余三个返回 `CL_OK` / `CL_WBUSY`（停机中）/ `CL_EINTERNAL`。
-- 回调类型语义与内存归属见 6.2；线程安全约束见 3.4。
+- **回调是阻塞点且有超时**：Cookie 拦截回调（`sdk_register_cookies_storage_cb`）超时 **5 秒**，安全决策回调（`sdk_register_security_decision_cb`）超时 **500 毫秒**。超时后 SDK 按原值继续，宿主的修改被丢弃。不要在这两个回调里做网络 I/O 或磁盘等待。
+- 回调类型语义与内存归属见 6.2；线程与重入约束见 3.4。
 
 #### 6.4.7 本机浏览器导航事件
 
@@ -2523,7 +2615,8 @@ int32_t sdk_unsubscribe_browser_events(sdk_subscription_t subscription,
 
 - 回调在专用串行线程执行，必须尽快返回；缓冲区仅回调期间有效。
 - 队列最多 2048 次投递或 8 MiB 数据，满队列直接丢弃，不阻塞 CDP、不重试、不写日志；丢弃计数只能通过 `sdk_info` 的 `coreRuntime.browserEventDispatcher.dropped` 观测。
-- 特有返回码：`CL_WBUSY`（消费线程启动失败，或 `sdk_unsubscribe_browser_events` 在 `timeout_ms` 内没等到回调退出——此时宿主**必须重试成功后**才能释放 `user_data`）、`CL_EINTERNAL`（事件分发器未就绪）。
+- 特有返回码：`CL_EINVALID`（`options`/`options_len` 组合非法、`cb` 或 `out_subscription` 为 NULL、`subscription` 传 0）、`CL_ENOTFOUND`（单例不存在，或 `subscription` 未知/已注销）、`CL_WBUSY`（消费线程启动失败，或 `sdk_unsubscribe_browser_events` 在 `timeout_ms` 内没等到回调退出——此时宿主**必须重试成功后**才能释放 `user_data`）、`CL_EINTERNAL`（事件分发器未就绪）。
+- 在事件回调线程内调用 `sdk_unsubscribe_browser_events` 不会等待自身退出，直接按成功返回 `CL_OK`。
 
 ### 6.5 浏览器接口
 
@@ -2554,7 +2647,7 @@ int32_t sdk_browser_install(const char *data, size_t len);
 | `cores[].type` | string | 否 | `chrome` | 内核类型 |
 | `cores[].kernelId` | string | 否 | — | `type` 的等价别名，二者同时存在时 `kernelId` 生效 |
 
-特有返回码：`CL_ENOTINITIALIZED`（未初始化）、`CL_EINVALID`（`cores` 为空）、后端内核目录查询失败时原样返回其错误码。
+特有返回码：该函数是**异步入口**，受理后恒返回 `CL_DONE`。`CL_ENOTINITIALIZED`（未初始化）、`CL_EINVALID`（`cores` 为空）、以及后端内核目录查询失败的错误码**不出现在函数返回值上**，而是作为任务终态出现在 `sdk_result_cb_t` 回调的 `code` 里（配合 `browser-install-failed`(20353) 事件）。
 
 事件：起始 `browser-install`(20350)、进度 `browser-install-progress`(20351)、终态 `browser-install-success`(20352) / `browser-install-failed`(20353)。事件 `data` 含 `id`、`major`、`kernelName`、`type`、`kernelId`、`versionCode`、`minVersionCode`、`platform`、`arch`、`url`、`md5`、`sha256`，进度值只在 `percent >= 0` 时出现。
 
@@ -2569,7 +2662,7 @@ int32_t sdk_browser_open(const char *data, size_t len);
 推荐的最小请求体：
 
 ```json
-{"envs":[{"envId":"2062428528552448000","urls":["https://example.com"]}]}
+{"envs":[{"envId":"1000000000000000001","urls":["https://example.com"]}]}
 ```
 
 常用字段（`envs[]` 元素也可以直接是 envId 数字或十进制字符串）：
@@ -2585,15 +2678,18 @@ int32_t sdk_browser_open(const char *data, size_t len);
 | `envs[].cookies` | array | 否 | 使用托管快照 | 显式提供本次启动注入的 Cookie；传 `[]` 与省略语义不同（省略=用托管数据，`[]`=显式空） |
 | `envs[].extensions` | array\<object\> | 否 | 后端下发 | 扩展列表，元素含 `name`/`id`/`packType`/`component`/`data`，`packType`：0=解包目录、1=crx、2=zip；`id` 必须是初始化阶段从扩展目录扫到的扩展 ID（由 manifest 的 `key` 派生） |
 | `envs[].yunConfig` | object | 否 | 后端下发 | 云配置对象 |
+| `envs[].disableOssSync` | bool | 否 | `false` | `true` 时该环境本次打开期间不上传 OSS、不从 OSS 下载，Cookie/Storage 仅通过本地 SQLite 持久化与恢复。全局 OSS 配置关闭时该字段无效 |
+| `envs[].enableStorage` | int | 否 | `1` | 传给浏览器内核的 Storage 开关；仅接受整数（传 `true`/`"1"` 被静默忽略）。**不控制** SDK 侧的 Cookie/Storage 上传与恢复 |
+| `envs[].enableDevtools` | int | 否 | `2` | DevTools 开关；仅接受整数 |
 | `envs[].proxy` | string | 否 | 环境所有 | **不要在 open 里覆盖**：代理归环境所有，覆盖行为不受支持，请用 `forward` |
 
-其余字段（`finger`、`config`、`browser`、`cookie`、`storage`、`searchEngine`、`dek`、`expireTime` 等）通常由后端 `getEnvInfo` 下发，宿主无需手填；如果显式提供，会覆盖本次启动使用的对应值。字段全集与 Web API `POST /sdk/v1/browser/open`（5.11）一致。
+**请求字段的覆盖范围**：SDK 在 open 流程里会先向后端拉取 `getEnvInfo`，然后只把下列请求字段重新盖回去——`args`、`urls`、`forward`、`bridge`、`yunConfig`、`extensions`、`cookies`、`disableOssSync`。其中 `args`/`urls`/`extensions`/`yunConfig` **只在非空时覆盖**（无法用空数组清空）。其他字段（`finger`、`config`、`browser`、`cookie`、`storage`、`searchEngine`、`dek`、`expireTime`、`envName`、`os`、`proxy`、`bridgeProxy` 等）即使显式传入，也会被后端下发值覆盖而静默失效。字段全集与 Web API `POST /sdk/v1/browser/open`（5.11）一致。
 
 重要行为：
 
-- **环境已在运行且进程存活时**：SDK 只激活已有窗口，不重启浏览器，也**不会打开 `urls` 里的地址**，终态是 `browser-open-success` + `CL_WBRWALREADYRUNNING`(107) + `data.alreadyRunning = true`。要在已运行环境里开新标签页，请用 `sdk_browser_command` 发 `Target.createTarget`。
+- **环境已在运行且进程存活时**：SDK 只激活已有窗口，不重启浏览器，也**不会打开 `urls` 里的地址**，终态是 `browser-open-success` + `CL_WBRWALREADYRUNNING`(107) + `data.alreadyRunning = true`。要在已运行环境里开新标签页，请用 `sdk_browser_command` 发 `Target.createTarget`。这条语义使重复 open 同一环境是**幂等**的。
 - **请求的环境全部处于 busy**（正在下载/准备/启动/关闭，或被隔离）时：函数仍返回 `CL_DONE`，真实的 `CL_WBUSY` 只出现在通知体里。
-- 特有返回码：`CL_ENOTINITIALIZED`、`CL_EINVALID`（`envs` 为空）。
+- 特有返回码：该函数是**异步入口**，受理后恒返回 `CL_DONE`。`CL_ENOTINITIALIZED`、`CL_EINVALID`（`envs` 为空）、`CL_WBUSY` 都**不出现在函数返回值上**，只作为任务终态出现在 `sdk_result_cb_t` 回调的 `code` 里。
 
 #### 6.5.3 `sdk_browser_close`
 
@@ -2604,7 +2700,7 @@ int32_t sdk_browser_close(const char *data, size_t len);
 异步关闭环境，受理返回 `CL_DONE`。
 
 ```json
-{"envs":["2062428528552448000"]}
+{"envs":["1000000000000000001"]}
 ```
 
 | 字段 | 类型 | 必填 | 默认 | 说明 |
@@ -2624,7 +2720,7 @@ int32_t sdk_browser_info(char **out_data, size_t *out_len);
 无请求体。C ABI 返回的是**裸数组**（Web API 会多包一层 `{"envs":[...]}`）：
 
 ```json
-[{"envId":"2062428528552448000","remoteDebuggingPort":9222}]
+[{"envId":"1000000000000000001","remoteDebuggingPort":9222}]
 ```
 
 只包含正在启动、或已启动且进程存活的环境。特有返回码：`CL_EINTERNAL`（内部序列化为空或分配失败）。
@@ -2738,7 +2834,7 @@ int32_t sdk_browser_command(const char *data, size_t len,
 在已运行环境里新开标签页的推荐写法：
 
 ```json
-{"envId":"2062428528552448000","method":"Target.createTarget",
+{"envId":"1000000000000000001","method":"Target.createTarget",
  "params":{"url":"https://example.com"}}
 ```
 
@@ -2796,7 +2892,8 @@ int32_t sdk_env_destroy(const char *data, size_t len, char **out_data, size_t *o
 | `sdk_env_destroy` | 透传；`envId` 数字会被改写为字符串 | 后端原始响应 JSON | `/sdk/v1/env/destroy` |
 
 - `envId` 在这些接口里既可传十进制字符串也可传数字，SDK 会按后端要求转换。
-- 特有返回码：`CL_ENOTINITIALIZED`（未初始化或缺后端凭据）、`CL_EINVALID`（请求体为空或非法 JSON）、`CL_EHTTP_POST`（HTTP 失败或非 2xx）、`CL_EBRW_INVALIDENVID`（`getinfo`）、`CL_ESDKAPI`（`getinfo` 会把后端业务失败提升为该码；`create`/`update`/`page`/`destroy` 的后端业务失败只记日志，返回码仍是 `CL_OK`——**必须解析响应体里的业务 `code`**）。
+- 特有返回码：`CL_ENOTINITIALIZED`（未初始化或缺后端凭据）、`CL_EINVALID`（请求体为空或非法 JSON）、`CL_EHTTP_POST`（HTTP 失败或非 2xx）、`CL_EBRW_INVALIDENVID`（`getinfo`、`getcookiehistory`）、`CL_ESDKAPI`（后端业务失败时**五个接口都会**把返回码改为 `CL_ESDKAPI`(-4000)，不保留 `CL_OK`）。拿到 `CL_ESDKAPI` 表示"网络与协议正常、业务被拒绝"，应读响应体里的业务 `msg` 展示给用户，不要当成传输故障重试。业务成功的判据是响应体里的业务 `code == 200`。
+- `out_data` / `out_len` 可传 NULL，此时接口退化为异步（返回 `CL_DONE`，请求仍被发送，但调用方拿不到响应体）。如果你需要读取响应体，两个 out 参数都不能为 NULL。
 - 副作用：`sdk_env_destroy` 在后端删除成功后，还会删除本地 `userDataDir/<envId>` 目录。
 
 #### 6.6.2 `sdk_env_netdiag`
@@ -2883,7 +2980,7 @@ int32_t sdk_set_cookies_local(const char *data, size_t len,
 
 ```json
 {
-  "envId":"2062428528552448000",
+  "envId":"1000000000000000001",
   "source":"sqlite",
   "cookieCount":0,
   "packetBytes":128,
@@ -3073,7 +3170,7 @@ int start_sdk(const char *user_sig) {
 
 ```c
 const char *open_req =
-    "{\"envs\":[{\"envId\":\"2062428528552448000\","
+    "{\"envs\":[{\"envId\":\"1000000000000000001\","
     "\"urls\":[\"https://example.com\"]}]}";
 int32_t code = sdk_browser_open(open_req, strlen(open_req));
 /* code == CL_DONE(1) 表示已受理；
@@ -3082,7 +3179,7 @@ int32_t code = sdk_browser_open(open_req, strlen(open_req));
    但 code 为 CL_WBRWALREADYRUNNING(107) 且 data.alreadyRunning == true，
    此时 urls 不会被打开。 */
 
-const char *close_req = "{\"envs\":[\"2062428528552448000\"]}";
+const char *close_req = "{\"envs\":[\"1000000000000000001\"]}";
 code = sdk_browser_close(close_req, strlen(close_req));
 /* 等 type == "browser-close-success"；注意它只表示浏览器已退出，
    Cookie/Storage 上传完成与否见 7.6。 */
@@ -3109,7 +3206,7 @@ call_sync(sdk_browser_core_check, "{\"type\":\"chrome\",\"major\":\"141\"}");
 
 /* 例：向运行中的环境新开一个标签页 */
 call_sync(sdk_browser_command,
-          "{\"envId\":\"2062428528552448000\","
+          "{\"envId\":\"1000000000000000001\","
           "\"method\":\"Target.createTarget\","
           "\"params\":{\"url\":\"https://example.com\"}}");
 ```

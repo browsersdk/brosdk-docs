@@ -49,8 +49,8 @@ BroSDK 是一个高性能的多环境浏览器管理 SDK，使用 C/C++ 实现�
 | 平台 | 架构 | 库文件 | 状态 |
 | --- | --- | --- | --- |
 | Windows | x64 | `brosdk.dll` | ✅ 已发布 |
-| Linux | x64 | `brosdk.so` | 🚧 计划中 |
-| macOS | arm64 / x64 | `brosdk.dylib` | 🚧 测试中 |
+| Linux | x64 | `brosdk.so` | ✅ 正式支持 |
+| macOS | arm64 / x64 | `brosdk.dylib` | ✅ 正式支持 |
 
 > 目前仅 Windows x64 已完全验证。其他平台需要联系维护团队获取支持。
 
