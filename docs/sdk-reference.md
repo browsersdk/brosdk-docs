@@ -1244,7 +1244,9 @@ Web API 使用标准 BroSDK envelope，诊断对象位于 `data.systemProxy`：
 
 ### 5.13 `POST /sdk/v1/browser/cleanup`
 
-同步清理本地浏览器缓存。该接口同时支持清理指定环境的 `userdatadir` 缓存，以及浏览器内核下载缓存 `cores/.cache`。
+同步受理本地缓存清理。该接口同时支持清理指定环境的 `userdatadir` 缓存，以及浏览器内核下载缓存 `cores/.cache`。
+
+**注意"同步"的边界**：环境目录的清理分两步——先把 `userdatadir` 改名到墓碑目录（同步完成），再由后台任务递归删除（异步）。接口返回时磁盘空间**尚未**释放，详见下方"关键语义"。
 
 请求字段：
 
@@ -1253,7 +1255,7 @@ Web API 使用标准 BroSDK envelope，诊断对象位于 `data.systemProxy`：
 | `envs`           | array            | 否       | 要清理 `userdatadir` 缓存的环境 ID 列表，最多 128 个                                   |
 | `cores`          | array            | 否       | 要清理的内核下载缓存列表；字段缺省表示不清理内核缓存，空数组表示清理全部 `.cache` 文件 |
 | `cores[ ].major` | integer / string | 条件必填 | 要清理的浏览器核心主版本号，例如 `141`                                                 |
-| `cores[ ].type`  | string           | 否       | 内核类型过滤，例如 `chrome`；不传则仅按 `major` 匹配                                   |
+| `cores[ ].type`  | string           | 否       | 内核类型过滤，例如 `chrome`；**不传时按 `chrome` 处理**（不是"不过滤"），因此非 chrome 内核的缓存必须显式指定类型 |
 | `cores[ ].kernelId` | string        | 否       | `type` 的等价别名；二者同时存在时 `kernelId` 生效                                       |
 
 `envs` 和 `cores` 至少需要提供一个有效清理目标；两者可以同时提供。
@@ -1263,6 +1265,20 @@ Web API 使用标准 BroSDK envelope，诊断对象位于 `data.systemProxy`：
 - `envs` 最多 128 项
 - `cores` 最多 64 项
 - 字符串形式的 `envId` 必须是纯 ASCII 十进制数字，否则该项被判为无效
+
+返回码（顶层 `code`）：
+
+| 返回码 | 触发条件 |
+| --- | --- |
+| `CL_ENOTINITIALIZED` | `sdk_init` 未成功 |
+| `CL_EINVALID` | 请求体非法；`envs` 不是数组或超过 128；`cores` 不是数组或超过 64；`envs` 与 `cores` 都未提供有效目标；存在非法 `envId` 或非法 `cores` 项 |
+| `CL_EBUSY` | 存在正在运行或处于 open/close 队列中的环境 |
+| `CL_EINTERNAL` | 目录改名失败，或后台删除任务投递失败 |
+| `CL_OK` | 全部目标处理完成（含 `not_found`） |
+
+多种情况同时出现时，顶层 `code` 的优先级是 **`CL_EBUSY` > `CL_EINVALID` > `CL_EINTERNAL`**；单项结果各自带自己的 `code` 与 `status`。
+
+终态事件：`browser-cleanup-success` / `browser-cleanup-failed`。
 
 `envs[ ]` 支持：
 
@@ -1329,7 +1345,10 @@ Web API 使用标准 BroSDK envelope，诊断对象位于 `data.systemProxy`：
         "code": 0,
         "msg": "ok",
         "status": "deleted",
-        "userDataDir": "C:/BroSDK/1234567890/userdata/1000000000000000001"
+        "userDataDir": "C:/BroSDK/1234567890/userdata/1000000000000000001",
+        "cleanupPath": "C:/BroSDK/1234567890/userdata/.cleanup/1000000000000000001-1758518400000-0",
+        "detail": "userDataDir moved to tombstone; deferred delete scheduled",
+        "deferredDelete": true
       },
       {
         "envId": "1000000000000000002",
@@ -1366,15 +1385,21 @@ Web API 使用标准 BroSDK envelope，诊断对象位于 `data.systemProxy`：
 
 - `browser/cleanup` 删除指定环境的本地 `userdatadir` 缓存时，不销毁后端环境记录
 
-- `cores` 只删除内核下载缓存 `cores/.cache` 中的 `.zip`、`.part`、`.merge` 文件，不删除已安装内核目录
+- `cores` 只删除内核下载缓存 `cores/.cache` 中**该目录下直接命中**的 `.zip`、`.part`、`.merge` 文件；不递归子目录，不删除已安装的内核目录，也不碰安装中间态目录（`.installing` / `.backup`）。因此它不能用来回收已安装内核占用的空间
 
-- `cores` 字段缺省表示不处理内核缓存；`"cores": []` 表示清理全部 `.cache` 缓存；`"cores": [{"major": 141}]` 表示只清理指定主版本缓存
+- `cores` 字段缺省表示不处理内核缓存；`"cores": []` 表示清理全部 `.cache` 缓存；`"cores": [{"major": 141}]` 表示只清理指定主版本缓存（类型默认按 `chrome`）
 
 - 如果指定环境正在运行，或仍处于 `browser/open` / `browser/close` 队列中，该环境返回 `CL_EBUSY`，结果项状态为 `busy`
 
-- 如果请求中任一环境忙碌，顶层 `code` 返回 `CL_EBUSY`；如果存在非法环境 ID 或非法 `cores` 项，顶层 `code` 返回 `CL_EINVALID`
+- `status: "deleted"` **只表示原 `userdatadir` 已被改名腾空**，真正的递归删除由后台任务异步完成。此时结果项会带上 `cleanupPath`（墓碑目录）、`deferredDelete: true` 和 `detail` 说明。接口返回时磁盘空间尚未释放，也不要立即把该 envId 的目录当作可复用状态
 
-- `not_found` 表示该环境本地缓存目录不存在，按清理完成处理
+- 后台删除任务若投递失败，顶层 `code` 返回 `CL_EINTERNAL`；墓碑目录会残留，且**没有启动期自动清扫**，需要再次调用本接口或手工清理
+
+- `not_found` 表示该环境本地缓存目录不存在，按清理完成处理，结果项 `code` 为 `0`
+
+- 重复的 `envId` 会被去重，只处理一次
+
+- 该接口**没有二次确认参数**。删除 `userdatadir` 等于丢弃该环境的全部本地状态（Cookie、Storage、缓存、扩展数据、登录态），且不可恢复；宿主侧应自行加防误触确认
 
 ### 5.14 `POST /sdk/v1/token/update`
 
